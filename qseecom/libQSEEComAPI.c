@@ -807,8 +807,11 @@ int QSEECom_receive_req(struct QSEECom_handle *handle, void *buf, uint32_t len)
     memset(&b, 0, sizeof(b));
     b.ptr = (uintptr_t)buf;
     b.len = len;
-    if (ioctl(h->bridge_fd, QSEE_BRIDGE_IOC_LISTENER_RECV, &b) < 0)
+    while (ioctl(h->bridge_fd, QSEE_BRIDGE_IOC_LISTENER_RECV, &b) < 0) {
+        if (errno == EINTR)
+            continue;
         return -1;
+    }
     return 0;
 }
 
