@@ -796,6 +796,13 @@ int QSEECom_unregister_listener(struct QSEECom_handle *handle)
     return 0;
 }
 
+static bool ptr_in_sbuf(const struct qseecom_handle_impl *h, const void *ptr)
+{
+    uintptr_t base = (uintptr_t)h->ion_sbuffer;
+    uintptr_t p = (uintptr_t)ptr;
+    return p >= base && p < base + h->sb_size;
+}
+
 int QSEECom_receive_req(struct QSEECom_handle *handle, void *buf, uint32_t len)
 {
     struct qseecom_handle_impl *h = (struct qseecom_handle_impl *)handle;
@@ -803,15 +810,20 @@ int QSEECom_receive_req(struct QSEECom_handle *handle, void *buf, uint32_t len)
 
     if (!h || h->kind != HANDLE_BRIDGE_LISTENER || h->bridge_fd < 0 || !buf || !len)
         return -1;
+    if (len > h->sb_size)
+        return -1;
 
     memset(&b, 0, sizeof(b));
-    b.ptr = (uintptr_t)buf;
-    b.len = len;
+    b.ptr = (uintptr_t)h->ion_sbuffer;
+    b.len = h->sb_size;
     while (ioctl(h->bridge_fd, QSEE_BRIDGE_IOC_LISTENER_RECV, &b) < 0) {
         if (errno == EINTR)
             continue;
         return -1;
     }
+
+    if (!ptr_in_sbuf(h, buf))
+        memcpy(buf, h->ion_sbuffer, len);
     return 0;
 }
 
@@ -822,10 +834,15 @@ int QSEECom_send_resp(struct QSEECom_handle *handle, void *send_buf, uint32_t le
 
     if (!h || h->kind != HANDLE_BRIDGE_LISTENER || h->bridge_fd < 0 || !send_buf || !len)
         return -1;
+    if (len > h->sb_size)
+        return -1;
+
+    if (!ptr_in_sbuf(h, send_buf))
+        memcpy(h->ion_sbuffer, send_buf, len);
 
     memset(&b, 0, sizeof(b));
-    b.ptr = (uintptr_t)send_buf;
-    b.len = len;
+    b.ptr = (uintptr_t)h->ion_sbuffer;
+    b.len = h->sb_size;
     if (ioctl(h->bridge_fd, QSEE_BRIDGE_IOC_LISTENER_RESP, &b) < 0)
         return -1;
     return 0;
