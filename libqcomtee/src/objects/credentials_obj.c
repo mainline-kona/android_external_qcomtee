@@ -5,7 +5,9 @@
 #include <unistd.h>
 #include <sys/time.h>
 #include <qcomtee_object_types.h>
-#ifdef USE_QCBOR
+#ifdef USE_INLINE_CBOR
+#include <string.h>
+#elif defined(USE_QCBOR)
 #include <qcbor/qcbor.h>
 #else
 #include <cbor.h>
@@ -34,7 +36,42 @@ enum {
 };
 
 #define CREDENTIALS_BUF_SIZE_INC 4096
-#ifdef USE_QCBOR
+#ifdef USE_INLINE_CBOR
+/* Minimal RFC 8949 CBOR encoder for {attr_uid: uint32, attr_system_time: uint64}. */
+static int credentials_init(struct qcomtee_ubuf *ubuf)
+{
+	uint8_t *buf = calloc(1, 32);
+	uint32_t uid = (uint32_t)getuid();
+	uint64_t ts = (uint64_t)get_time_in_ms();
+	size_t n = 0;
+
+	if (!buf)
+		return -1;
+
+	buf[n++] = 0xa2; /* 2-element map */
+	buf[n++] = (uint8_t)attr_uid;
+	buf[n++] = 0x1a; /* uint32 */
+	buf[n++] = (uint8_t)(uid >> 24);
+	buf[n++] = (uint8_t)(uid >> 16);
+	buf[n++] = (uint8_t)(uid >> 8);
+	buf[n++] = (uint8_t)(uid);
+
+	buf[n++] = (uint8_t)attr_system_time;
+	buf[n++] = 0x1b; /* uint64 */
+	buf[n++] = (uint8_t)(ts >> 56);
+	buf[n++] = (uint8_t)(ts >> 48);
+	buf[n++] = (uint8_t)(ts >> 40);
+	buf[n++] = (uint8_t)(ts >> 32);
+	buf[n++] = (uint8_t)(ts >> 24);
+	buf[n++] = (uint8_t)(ts >> 16);
+	buf[n++] = (uint8_t)(ts >> 8);
+	buf[n++] = (uint8_t)(ts);
+
+	ubuf->addr = buf;
+	ubuf->size = n;
+	return 0;
+}
+#elif defined(USE_QCBOR)
 static int realloc_useful_buf(UsefulBuf *buf)
 {
 	void *ptr;

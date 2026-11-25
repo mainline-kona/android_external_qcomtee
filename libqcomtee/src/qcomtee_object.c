@@ -1,6 +1,7 @@
 // Copyright (c) 2025, Qualcomm Innovation Center, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause
 
+#include <alloca.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <unistd.h>

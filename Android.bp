@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+cc_library_shared {
+    name: "libQSEEComAPI",
+    vendor: true,
+    srcs: [
+        "libqcomtee/src/qcomtee_object.c",
+        "libqcomtee/src/objects/mem_obj.c",
+        "libqcomtee/src/objects/credentials_obj.c",
+        "qseecom/libQSEEComAPI.c",
+    ],
+    local_include_dirs: [
+        "libqcomtee/include",
+        "libqcomtee/src",
+        "qseecom",
+    ],
+    export_include_dirs: [
+        "qseecom",
+    ],
+    cflags: [
+        "-DUSE_INLINE_CBOR",
+        "-Wno-unused-parameter",
+        "-Wno-pointer-arith",
+    ],
+    shared_libs: [
+        "liblog",
+    ],
+}
