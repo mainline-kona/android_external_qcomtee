@@ -106,12 +106,23 @@ enum handle_kind {
     HANDLE_BRIDGE_LISTENER = 3,
 };
 
+struct qseecom_smo_cache_entry {
+    int fd;
+    dev_t dev;
+    ino_t ino;
+    size_t len;
+    void *mapped;
+    struct qcomtee_object *smo;
+};
+
 struct qseecom_handle_impl {
     unsigned char *ion_sbuffer; /* MUST remain first field (ABI) */
     uint32_t sb_size;
     enum handle_kind kind;
     /* QTEE path */
     struct qcomtee_object *app_obj;
+    pthread_mutex_t smo_lock;
+    struct qseecom_smo_cache_entry smo_cache[QSEECOM_MAX_ION_FD];
     /* Bridge path */
     int bridge_fd;
     uint32_t app_id;
@@ -480,6 +491,9 @@ int QSEECom_start_app(struct QSEECom_handle **clnt_handle, const char *path,
         return -1;
     }
     h->sb_size = (uint32_t)alloc_sz;
+    pthread_mutex_init(&h->smo_lock, NULL);
+    for (int i = 0; i < QSEECOM_MAX_ION_FD; i++)
+        h->smo_cache[i].fd = -1;
 
     /* 1. Try QTEE IQSEEComCompatAppLoader first */
     if (ensure_qtee_ready() == 0) {
@@ -513,6 +527,23 @@ int QSEECom_start_app_V2(struct QSEECom_handle **clnt_handle, const char *path,
     return QSEECom_start_app(clnt_handle, path, fname, sb_size);
 }
 
+static void smo_cache_clear(struct qseecom_handle_impl *h)
+{
+    for (int i = 0; i < QSEECOM_MAX_ION_FD; i++) {
+        struct qseecom_smo_cache_entry *e = &h->smo_cache[i];
+        if (e->smo != QCOMTEE_OBJECT_NULL) {
+            qcomtee_memory_object_release(e->smo);
+            e->smo = QCOMTEE_OBJECT_NULL;
+        }
+        if (e->mapped) {
+            munmap(e->mapped, e->len);
+            e->mapped = NULL;
+        }
+        e->fd = -1;
+        e->len = 0;
+    }
+}
+
 int QSEECom_shutdown_app(struct QSEECom_handle **handle)
 {
     struct qseecom_handle_impl *h;
@@ -522,10 +553,16 @@ int QSEECom_shutdown_app(struct QSEECom_handle **handle)
         return -1;
 
     h = (struct qseecom_handle_impl *)(*handle);
-    if (h->kind == HANDLE_QTEE && h->app_obj != QCOMTEE_OBJECT_NULL) {
-        qcomtee_object_invoke(h->app_obj, IQSEECOM_COMPAT_OP_DISCONNECT, NULL, 0, &result);
-        qcomtee_object_refs_dec(h->app_obj);
-        h->app_obj = QCOMTEE_OBJECT_NULL;
+    if (h->kind == HANDLE_QTEE) {
+        pthread_mutex_lock(&h->smo_lock);
+        smo_cache_clear(h);
+        pthread_mutex_unlock(&h->smo_lock);
+        pthread_mutex_destroy(&h->smo_lock);
+        if (h->app_obj != QCOMTEE_OBJECT_NULL) {
+            qcomtee_object_invoke(h->app_obj, IQSEECOM_COMPAT_OP_DISCONNECT, NULL, 0, &result);
+            qcomtee_object_refs_dec(h->app_obj);
+            h->app_obj = QCOMTEE_OBJECT_NULL;
+        }
     } else if (h->bridge_fd >= 0) {
         close(h->bridge_fd);
         h->bridge_fd = -1;
@@ -537,6 +574,57 @@ int QSEECom_shutdown_app(struct QSEECom_handle **handle)
     return 0;
 }
 
+static struct qseecom_smo_cache_entry *
+smo_cache_get(struct qseecom_handle_impl *h, int fd, const struct stat *st)
+{
+    size_t len = (size_t)st->st_size;
+    int free_slot = -1;
+
+    for (int i = 0; i < QSEECOM_MAX_ION_FD; i++) {
+        struct qseecom_smo_cache_entry *e = &h->smo_cache[i];
+        if (e->fd == fd && e->dev == st->st_dev &&
+            e->ino == st->st_ino && e->len == len &&
+            e->mapped && e->smo != QCOMTEE_OBJECT_NULL) {
+            return e;
+        }
+        if (e->fd < 0 && free_slot < 0)
+            free_slot = i;
+    }
+
+    int slot = (free_slot >= 0) ? free_slot : 0;
+    struct qseecom_smo_cache_entry *e = &h->smo_cache[slot];
+    if (e->smo != QCOMTEE_OBJECT_NULL) {
+        qcomtee_memory_object_release(e->smo);
+        e->smo = QCOMTEE_OBJECT_NULL;
+    }
+    if (e->mapped) {
+        munmap(e->mapped, e->len);
+        e->mapped = NULL;
+    }
+    e->fd = -1;
+
+    void *va = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (va == MAP_FAILED) {
+        QLOGE("mmap(ion_fd=%d, len=%zu) failed: %s", fd, len, strerror(errno));
+        return NULL;
+    }
+
+    struct qcomtee_object *smo = QCOMTEE_OBJECT_NULL;
+    if (qcomtee_memory_object_alloc(len, g_root, &smo) != 0) {
+        QLOGE("qcomtee_memory_object_alloc(%zu) failed", len);
+        munmap(va, len);
+        return NULL;
+    }
+
+    e->fd = fd;
+    e->dev = st->st_dev;
+    e->ino = st->st_ino;
+    e->len = len;
+    e->mapped = va;
+    e->smo = smo;
+    return e;
+}
+
 static int send_cmd_qtee(struct qseecom_handle_impl *h, void *send_buf, uint32_t sbuf_len,
                          void *resp_buf, uint32_t rbuf_len,
                          struct QSEECom_ion_fd_info *ifd_data, uint32_t is64)
@@ -544,13 +632,11 @@ static int send_cmd_qtee(struct qseecom_handle_impl *h, void *send_buf, uint32_t
     struct qcomtee_param params[10];
     uint32_t offsets[QSEECOM_MAX_ION_FD] = { 0 };
     uint32_t n_offsets = 0;
-    struct qcomtee_object *smos[QSEECOM_MAX_ION_FD] = {
-        QCOMTEE_OBJECT_NULL, QCOMTEE_OBJECT_NULL, QCOMTEE_OBJECT_NULL, QCOMTEE_OBJECT_NULL
-    };
-    void *mapped[QSEECOM_MAX_ION_FD] = { NULL, NULL, NULL, NULL };
-    size_t mapped_len[QSEECOM_MAX_ION_FD] = { 0 };
+    struct qseecom_smo_cache_entry *entries[QSEECOM_MAX_ION_FD] = { NULL, NULL, NULL, NULL };
     qcomtee_result_t result = 0;
     int ret = -1;
+
+    pthread_mutex_lock(&h->smo_lock);
 
     if (ifd_data) {
         for (int i = 0; i < QSEECOM_MAX_ION_FD; i++) {
@@ -562,20 +648,12 @@ static int send_cmd_qtee(struct qseecom_handle_impl *h, void *send_buf, uint32_t
                 QLOGE("fstat(ion_fd=%d) failed: %s", fd, strerror(errno));
                 goto cleanup;
             }
-            size_t len = (size_t)st.st_size;
-            void *va = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-            if (va == MAP_FAILED) {
-                QLOGE("mmap(ion_fd=%d, len=%zu) failed: %s", fd, len, strerror(errno));
+            struct qseecom_smo_cache_entry *e = smo_cache_get(h, fd, &st);
+            if (!e)
                 goto cleanup;
-            }
-            mapped[n_offsets] = va;
-            mapped_len[n_offsets] = len;
 
-            if (qcomtee_memory_object_alloc(len, g_root, &smos[n_offsets]) != 0) {
-                QLOGE("qcomtee_memory_object_alloc(%zu) failed", len);
-                goto cleanup;
-            }
-            memcpy(qcomtee_memory_object_addr(smos[n_offsets]), va, len);
+            entries[n_offsets] = e;
+            memcpy(qcomtee_memory_object_addr(e->smo), e->mapped, e->len);
             offsets[n_offsets] = ifd_data->data[i].cmd_buf_offset;
             n_offsets++;
         }
@@ -618,7 +696,7 @@ static int send_cmd_qtee(struct qseecom_handle_impl *h, void *send_buf, uint32_t
 
     for (int i = 0; i < QSEECOM_MAX_ION_FD; i++) {
         params[6 + i].attr = QCOMTEE_OBJREF_INPUT;
-        params[6 + i].object = smos[i];
+        params[6 + i].object = entries[i] ? entries[i]->smo : QCOMTEE_OBJECT_NULL;
     }
 
     if (qcomtee_object_invoke(h->app_obj, IQSEECOM_COMPAT_OP_SEND_REQUEST,
@@ -629,18 +707,14 @@ static int send_cmd_qtee(struct qseecom_handle_impl *h, void *send_buf, uint32_t
 
     /* Copy any TA-modified shared buffer data back to caller's ION/dmabuf fd */
     for (uint32_t i = 0; i < n_offsets; i++) {
-        if (mapped[i] && smos[i] != QCOMTEE_OBJECT_NULL)
-            memcpy(mapped[i], qcomtee_memory_object_addr(smos[i]), mapped_len[i]);
+        if (entries[i])
+            memcpy(entries[i]->mapped, qcomtee_memory_object_addr(entries[i]->smo),
+                   entries[i]->len);
     }
     ret = 0;
 
 cleanup:
-    for (int i = 0; i < QSEECOM_MAX_ION_FD; i++) {
-        if (smos[i] != QCOMTEE_OBJECT_NULL)
-            qcomtee_memory_object_release(smos[i]);
-        if (mapped[i])
-            munmap(mapped[i], mapped_len[i]);
-    }
+    pthread_mutex_unlock(&h->smo_lock);
     return ret;
 }
 
